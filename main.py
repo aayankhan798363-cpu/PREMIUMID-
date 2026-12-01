@@ -7,7 +7,7 @@ import html
 import re
 from datetime import datetime
 from collections import defaultdict
-from typing import Dict, Any, List, Optional, Callable, Awaitable
+from typing import Dict, Any, List, Optional, Callable, Awaitable, Tuple
 
 from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware, types
 from aiogram.enums import ParseMode, ChatType
@@ -22,11 +22,35 @@ from aiogram.exceptions import TelegramAPIError
 
 import config
 from config import (
-    BOT_TOKEN, SUPER_ADMIN_ID, SUPER_ADMIN_IDS, WELCOME_IMAGE,
+    API_ID, API_HASH, BOT_TOKEN, SUPER_ADMIN_ID, SUPER_ADMIN_IDS, WELCOME_IMAGE,
     DEFAULT_SCAMMER_DM, UNAUTHORIZED_DM, PREMIUM_EMOJIS, get_p_emoji,
     get_btn_emoji, get_btn_emoji_id, logger
 )
 import database as db
+
+try:
+    from telethon import TelegramClient, events
+    from telethon.sessions import StringSession
+    from telethon.errors import (
+        FloodWaitError,
+        UserAlreadyParticipantError,
+        InviteHashExpiredError,
+        InviteHashInvalidError,
+    )
+    from telethon.tl.functions.messages import (
+        ImportChatInviteRequest,
+        GetFullChatRequest,
+    )
+    from telethon.tl.functions.channels import GetFullChannelRequest, JoinChannelRequest
+    from telethon.tl.functions.phone import GetGroupParticipantsRequest
+    from telethon.tl.types import (
+        UpdateGroupCallParticipants,
+        UpdateGroupCall,
+        PeerChannel,
+    )
+    HAS_TELETHON = True
+except ImportError:
+    HAS_TELETHON = False
 
 def strip_html_tags(text: str) -> str:
     return re.sub(r'<[^>]*>', '', text)
@@ -204,6 +228,16 @@ async def on_bot_chat_member_update(event: ChatMemberUpdated, bot: Bot):
         except Exception as e:
             logger.warning(f"Could not fetch channel admins for {chat_id}: {e}")
 
+        # Auto-sync VC Detector session in background (hands-free)
+        asyncio.create_task(
+            scan_chat_vc_and_ban_premium(
+                bot=bot,
+                chat_id=chat_id,
+                chat_title=event.chat.title or f"Chat {chat_id}",
+                auto_join_session=True,
+            )
+        )
+
         # Instant Admin Alert DM on Promotion
         actor_name = f"@{html.escape(added_by_user.username)}" if (added_by_user and added_by_user.username) else (html.escape(added_by_user.first_name) if added_by_user else "Admin")
         alert_text = (
@@ -272,6 +306,7 @@ async def command_start_handler(message: Message, bot: Bot):
         f"{get_p_emoji('shield')} <b>AUTO PROTECTION & ANTI-SCAMMER BOT</b> {get_p_emoji('shield')}\n\n"
         f"Welcome Admin, <b>{user_name}</b>!\n\n"
         f"• {get_p_emoji('check_box')} <b>Instant Premium Scam Ban</b>: Auto-detects & bans Premium account scammers.\n"
+        f"• {get_p_emoji('studio_mic')} <b>Auto VC Detector & Ban</b>: 24/7 auto-detects Voice Chat (VC) & instantly bans Premium accounts joining VC.\n"
         f"• {get_p_emoji('speech')} <b>DM Warning System</b>: Dispatches instant warning DMs to caught scammers.\n"
         f"• {get_p_emoji('sparkles')} <b>Normal Accounts Safe</b>: Only Premium accounts are targeted by anti-scam ban rules.\n"
         f"• {get_p_emoji('snowflake')} <b>Channel Report Shield</b>: Protects channels against malicious report flooding.\n"
@@ -349,7 +384,8 @@ async def callback_connect_chats(callback: CallbackQuery):
         c_settings = await db.get_chat_settings(chat['chat_id'])
         auto_acc = f"{get_p_emoji('check_box')} ON" if (c_settings and c_settings.get("auto_accept")) else f"{get_p_emoji('sweat')} OFF"
         scam_ban = f"{get_p_emoji('shield')} ON" if (c_settings and c_settings.get("anti_scam_premium_ban")) else f"{get_p_emoji('sweat')} OFF"
-        text += f"• {get_p_emoji('phone')} <b>{c_title}</b> (ID: <code>{chat['chat_id']}</code>)\n  Auto-Accept: {auto_acc} | Premium Scam Ban: {scam_ban}\n\n"
+        vc_ban = f"{get_p_emoji('studio_mic')} ON" if (not c_settings or c_settings.get("vc_premium_ban", 1)) else f"{get_p_emoji('sweat')} OFF"
+        text += f"• {get_p_emoji('phone')} <b>{c_title}</b> (ID: <code>{chat['chat_id']}</code>)\n  Auto-Accept: {auto_acc} | Scam Ban: {scam_ban} | Auto VC Ban: {vc_ban}\n\n"
         buttons.append([make_btn(f"Settings: {c_title[:18]}", callback_data=f"chat_settings_{chat['chat_id']}", style="primary", emoji_name="gear")])
 
     buttons.append([make_btn("Back to Menu", callback_data="cmd_back_main", style="danger", emoji_name="arrow_right")])
@@ -368,10 +404,12 @@ async def callback_chat_settings_detail(callback: CallbackQuery):
     c_title = html.escape(settings.get("chat_title", f"Chat {chat_id}"))
     aa_status = f"{get_p_emoji('check_box')} ON" if settings.get("auto_accept") else f"{get_p_emoji('sweat')} OFF"
     pb_status = f"{get_p_emoji('shield')} ON" if settings.get("anti_scam_premium_ban") else f"{get_p_emoji('sweat')} OFF"
+    vc_status = f"{get_p_emoji('studio_mic')} ON" if settings.get("vc_premium_ban", 1) else f"{get_p_emoji('sweat')} OFF"
     rs_status = f"{get_p_emoji('snowflake')} ON" if settings.get("report_shield") else f"{get_p_emoji('sweat')} OFF"
 
     btn_aa = "ON" if settings.get("auto_accept") else "OFF"
     btn_pb = "ON" if settings.get("anti_scam_premium_ban") else "OFF"
+    btn_vc = "ON" if settings.get("vc_premium_ban", 1) else "OFF"
     btn_rs = "ON" if settings.get("report_shield") else "OFF"
 
     text = (
@@ -379,12 +417,14 @@ async def callback_chat_settings_detail(callback: CallbackQuery):
         f"<b>Target Channel:</b> {get_p_emoji('phone')} <b>{c_title}</b> (<code>{chat_id}</code>)\n\n"
         f"• <b>Auto-Accept Join Requests:</b> {aa_status}\n"
         f"• <b>Premium Scammer Auto-Ban:</b> {pb_status}\n"
+        f"• <b>Auto VC Detector & Premium Ban:</b> {vc_status}\n"
         f"• <b>Channel Mass Report Shield:</b> {rs_status}\n"
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [make_btn(f"Auto-Accept Join Requests ({btn_aa})", callback_data=f"toggle_setting_{chat_id}_auto_accept", style="success" if btn_aa == "ON" else "danger", emoji_name="check_box" if btn_aa == "ON" else "sweat")],
         [make_btn(f"Premium Scammer Auto-Ban ({btn_pb})", callback_data=f"toggle_setting_{chat_id}_anti_scam_premium_ban", style="success" if btn_pb == "ON" else "danger", emoji_name="shield" if btn_pb == "ON" else "sweat")],
+        [make_btn(f"Auto VC Detector & Premium Ban ({btn_vc})", callback_data=f"toggle_setting_{chat_id}_vc_premium_ban", style="success" if btn_vc == "ON" else "danger", emoji_name="studio_mic" if btn_vc == "ON" else "sweat")],
         [make_btn(f"Channel Mass Report Shield ({btn_rs})", callback_data=f"toggle_setting_{chat_id}_report_shield", style="success" if btn_rs == "ON" else "danger", emoji_name="snowflake" if btn_rs == "ON" else "sweat")],
         [make_btn("Scan & Ban Old Premium Scammers", callback_data=f"scan_old_scammers_{chat_id}", style="danger", emoji_name="ninja")],
         [make_btn("Back to Connected Chats", callback_data="cmd_connect_chats", style="danger", emoji_name="arrow_right")]
@@ -400,11 +440,471 @@ async def callback_toggle_setting(callback: CallbackQuery):
 
     settings = await db.get_chat_settings(chat_id)
     if settings:
-        current_val = settings.get(setting_name, 0)
+        current_val = settings.get(setting_name, 1 if setting_name == "vc_premium_ban" else 0)
         new_val = 0 if current_val == 1 else 1
         await db.update_chat_setting(chat_id, setting_name, new_val)
         await callback.answer(f"Setting '{setting_name}' updated!", show_alert=False)
         await callback_chat_settings_detail(callback)
+
+# ==================== 24/7 HANDS-FREE AUTO VC DETECTOR & PREMIUM AUTO-BAN ENGINE ====================
+class VCUserbotSessionPool:
+    """Manages a persistent Telethon client for 24/7 hands-free Voice Chat (VC) monitoring."""
+
+    def __init__(self):
+        self.client: Optional["TelegramClient"] = None
+        self.current_session_str: str = ""
+        self._lock = asyncio.Lock()
+
+    async def get_client(self) -> Tuple[Optional["TelegramClient"], Optional[str]]:
+        if not HAS_TELETHON:
+            return None, "Telethon not installed"
+
+        async with self._lock:
+            session_str = await db.fetch_userbot_session_from_source_db()
+            if not session_str:
+                return None, "No userbot session found"
+
+            if self.client is not None and self.current_session_str == session_str:
+                try:
+                    if not self.client.is_connected():
+                        await self.client.connect()
+                    if await self.client.is_user_authorized():
+                        return self.client, None
+                except Exception:
+                    pass
+
+            if self.client is not None:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                self.client = None
+                self.current_session_str = ""
+
+            try:
+                client = TelegramClient(
+                    StringSession(session_str),
+                    API_ID,
+                    API_HASH,
+                    request_retries=3,
+                    connection_retries=3,
+                    retry_delay=1,
+                )
+                await client.connect()
+                if not await client.is_user_authorized():
+                    await client.disconnect()
+                    return None, "Session unauthorized"
+                self.client = client
+                self.current_session_str = session_str
+                return self.client, None
+            except Exception as e:
+                return None, str(e)
+
+    async def close(self):
+        async with self._lock:
+            if self.client is not None:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                self.client = None
+                self.current_session_str = ""
+
+
+vc_session_pool = VCUserbotSessionPool()
+ACTIVE_CALL_TO_CHAT: Dict[int, int] = {}
+VC_BANNED_CACHE: Dict[Tuple[int, int], float] = {}
+VC_SESSION_SYNCED_CHATS: Dict[int, float] = {}
+_vc_handler_registered_client: Optional[Any] = None
+
+
+async def _get_protected_admin_ids(bot: Bot, chat_id: int) -> set:
+    admin_ids = set(SUPER_ADMIN_IDS)
+    try:
+        bot_me = await bot.get_me()
+        admin_ids.add(bot_me.id)
+    except Exception:
+        pass
+    try:
+        admins = await bot.get_chat_administrators(chat_id)
+        for m in admins:
+            if m.user:
+                admin_ids.add(m.user.id)
+    except Exception:
+        pass
+    try:
+        saved_admins = await db.get_channel_admins(chat_id=chat_id)
+        for sa in saved_admins:
+            uid = sa.get("user_id")
+            if uid:
+                admin_ids.add(int(uid))
+    except Exception:
+        pass
+    try:
+        auth_users = await db.get_all_authorized_users()
+        for au in auth_users:
+            uid = au.get("user_id")
+            if uid:
+                admin_ids.add(int(uid))
+    except Exception:
+        pass
+    return admin_ids
+
+
+async def _auto_join_session_for_vc_detector(bot: Bot, client: "TelegramClient", chat_id: int) -> Optional[Any]:
+    """Automatically joins the userbot session to the target channel/group so it can monitor VC 24/7 hands-free."""
+    try:
+        me = await client.get_me()
+        session_uid = me.id
+    except Exception:
+        return None
+
+    need_join = True
+    try:
+        sm = await bot.get_chat_member(chat_id=chat_id, user_id=session_uid)
+        if sm.status in ("creator", "administrator", "member", "restricted"):
+            need_join = False
+        elif sm.status == "kicked":
+            try:
+                await bot.unban_chat_member(chat_id=chat_id, user_id=session_uid, only_if_banned=True)
+            except Exception:
+                pass
+    except Exception:
+        need_join = True
+
+    joined_entity = None
+    if need_join:
+        try:
+            chat_obj = await bot.get_chat(chat_id)
+            if getattr(chat_obj, "username", None):
+                updates = await client(JoinChannelRequest(chat_obj.username))
+                if getattr(updates, "chats", None):
+                    joined_entity = updates.chats[0]
+                need_join = False
+        except UserAlreadyParticipantError:
+            need_join = False
+        except Exception:
+            pass
+
+    if need_join:
+        try:
+            inv = await bot.create_chat_invite_link(chat_id=chat_id, creates_join_request=False, member_limit=1)
+            inv_hash = inv.invite_link.split("+")[-1].split("/")[-1].strip()
+            try:
+                updates = await client(ImportChatInviteRequest(inv_hash))
+                if getattr(updates, "chats", None):
+                    joined_entity = updates.chats[0]
+            except UserAlreadyParticipantError:
+                pass
+            except Exception as e_imp:
+                if "REQUEST" in str(e_imp).upper():
+                    try:
+                        await bot.approve_chat_join_request(chat_id=chat_id, user_id=session_uid)
+                    except Exception:
+                        pass
+            await asyncio.sleep(1.0)
+            try:
+                await bot.revoke_chat_invite_link(chat_id=chat_id, invite_link=inv.invite_link)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    if joined_entity is not None:
+        try:
+            return await client.get_input_entity(joined_entity)
+        except Exception:
+            pass
+
+    try:
+        return await client.get_input_entity(chat_id)
+    except Exception:
+        try:
+            raw_cid = str(chat_id)
+            if raw_cid.startswith("-100"):
+                return await client.get_input_entity(PeerChannel(int(raw_cid[4:])))
+        except Exception:
+            pass
+    return None
+
+
+async def ban_premium_vc_participant(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    username: str = "",
+    first_name: str = "",
+    is_premium_hint: Optional[bool] = None,
+    chat_title: str = "",
+    admin_ids: Optional[set] = None,
+) -> bool:
+    """Checks if a VC participant is a non-admin Premium account and immediately bans them from the chat & VC."""
+    now = time.time()
+    cache_key = (int(chat_id), int(user_id))
+    if now - VC_BANNED_CACHE.get(cache_key, 0.0) < 45.0:
+        return False
+
+    if admin_ids is None:
+        admin_ids = await _get_protected_admin_ids(bot, chat_id)
+
+    if int(user_id) in admin_ids:
+        return False
+
+    is_premium = bool(is_premium_hint) if is_premium_hint is not None else False
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        if member.status in ("creator", "administrator"):
+            return False
+        if member.user:
+            if member.user.is_bot:
+                return False
+            is_premium = is_premium or bool(member.user.is_premium)
+            username = username or (member.user.username or "")
+            first_name = first_name or (member.user.first_name or "")
+    except Exception:
+        if not is_premium:
+            return False
+
+    if not is_premium:
+        return False
+
+    VC_BANNED_CACHE[cache_key] = now
+    try:
+        await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+    except Exception as e:
+        logger.warning(f"VC Detector failed to ban premium user {user_id} in {chat_id}: {e}")
+        return False
+
+    try:
+        dm_text = (
+            f"{get_p_emoji('ninja')} <b>VC SECURITY BAN NOTICE</b> {get_p_emoji('studio_mic')}\n\n"
+            f"{DEFAULT_SCAMMER_DM}"
+        )
+        await bot.send_message(user_id=user_id, text=dm_text, parse_mode="HTML")
+    except Exception:
+        pass
+
+    await db.log_scammer_ban(
+        user_id=user_id,
+        username=username or "",
+        first_name=first_name or f"User_{user_id}",
+        chat_id=chat_id,
+        chat_title=chat_title or f"Chat {chat_id}",
+        reason="Auto VC Detector: Premium Account Joined Voice Chat"
+    )
+    logger.info(f"🎙️🚫 [AUTO VC DETECTOR] Banned Premium User {user_id} (@{username}) from VC in {chat_title} ({chat_id})")
+    return True
+
+
+async def scan_chat_vc_and_ban_premium(
+    bot: Bot,
+    chat_id: int,
+    chat_title: str = "",
+    auto_join_session: bool = False,
+) -> Dict[str, Any]:
+    client, sess_err = await vc_session_pool.get_client()
+    if sess_err or client is None:
+        return {"ok": False, "vc_active": False, "scanned": 0, "banned": 0}
+
+    entity = None
+    if auto_join_session:
+        entity = await _auto_join_session_for_vc_detector(bot, client, chat_id)
+
+    if entity is None:
+        try:
+            entity = await client.get_input_entity(chat_id)
+        except Exception:
+            now_ts = time.time()
+            if now_ts - VC_SESSION_SYNCED_CHATS.get(int(chat_id), 0.0) > 120.0:
+                VC_SESSION_SYNCED_CHATS[int(chat_id)] = now_ts
+                entity = await _auto_join_session_for_vc_detector(bot, client, chat_id)
+            if entity is None:
+                return {"ok": False, "vc_active": False, "scanned": 0, "banned": 0}
+
+    call_obj = None
+    try:
+        full_res = await client(GetFullChannelRequest(channel=entity))
+        full_chat = getattr(full_res, "full_chat", None)
+        call_obj = getattr(full_chat, "call", None)
+    except Exception:
+        try:
+            full_res = await client(GetFullChatRequest(chat_id=abs(int(chat_id))))
+            full_chat = getattr(full_res, "full_chat", None)
+            call_obj = getattr(full_chat, "call", None)
+        except Exception:
+            return {"ok": False, "vc_active": False, "scanned": 0, "banned": 0}
+
+    if not call_obj:
+        return {"ok": True, "vc_active": False, "scanned": 0, "banned": 0}
+
+    call_id = getattr(call_obj, "id", None)
+    if call_id:
+        ACTIVE_CALL_TO_CHAT[int(call_id)] = int(chat_id)
+
+    try:
+        gp_res = await client(GetGroupParticipantsRequest(
+            call=call_obj,
+            ids=[],
+            sources=[],
+            offset="",
+            limit=200,
+        ))
+    except Exception:
+        return {"ok": False, "vc_active": True, "scanned": 0, "banned": 0}
+
+    participants = getattr(gp_res, "participants", []) or []
+    users_map = {u.id: u for u in (getattr(gp_res, "users", []) or [])}
+
+    admin_ids = await _get_protected_admin_ids(bot, chat_id)
+    try:
+        me = await client.get_me()
+        if me:
+            admin_ids.add(me.id)
+    except Exception:
+        pass
+
+    scanned_count = 0
+    banned_count = 0
+    for part in participants:
+        peer = getattr(part, "peer", None)
+        uid = getattr(peer, "user_id", None)
+        if not uid:
+            continue
+        scanned_count += 1
+        u_obj = users_map.get(uid)
+        u_prem = bool(getattr(u_obj, "premium", False)) if u_obj is not None else None
+        u_name = getattr(u_obj, "username", "") or ""
+        f_name = getattr(u_obj, "first_name", "") or ""
+
+        did_ban = await ban_premium_vc_participant(
+            bot=bot,
+            chat_id=chat_id,
+            user_id=uid,
+            username=u_name,
+            first_name=f_name,
+            is_premium_hint=u_prem,
+            chat_title=chat_title,
+            admin_ids=admin_ids,
+        )
+        if did_ban:
+            banned_count += 1
+
+    return {"ok": True, "vc_active": True, "scanned": scanned_count, "banned": banned_count}
+
+
+def _attach_telethon_vc_realtime_listener(client: "TelegramClient", bot: Bot):
+    global _vc_handler_registered_client
+    if not HAS_TELETHON or client is None:
+        return
+    if _vc_handler_registered_client is client:
+        return
+    _vc_handler_registered_client = client
+
+    @client.on(events.Raw(types=[UpdateGroupCallParticipants, UpdateGroupCall]))
+    async def _on_raw_vc_update(update):
+        try:
+            if isinstance(update, UpdateGroupCall):
+                call = getattr(update, "call", None)
+                peer_chat_id = getattr(update, "chat_id", None)
+                if call and getattr(call, "id", None) and peer_chat_id:
+                    cid = int(peer_chat_id)
+                    if cid > 0 and not str(cid).startswith("-100"):
+                        cid = int(f"-100{cid}")
+                    ACTIVE_CALL_TO_CHAT[int(call.id)] = cid
+                    asyncio.create_task(
+                        scan_chat_vc_and_ban_premium(
+                            bot=bot,
+                            chat_id=cid,
+                            chat_title=f"Chat {cid}",
+                            auto_join_session=False,
+                        )
+                    )
+                return
+
+            if isinstance(update, UpdateGroupCallParticipants):
+                call = getattr(update, "call", None)
+                call_id = getattr(call, "id", None)
+                if not call_id:
+                    return
+                chat_id = ACTIVE_CALL_TO_CHAT.get(int(call_id))
+                if not chat_id:
+                    chats = await db.get_connected_chats()
+                    for c_doc in chats:
+                        c_id = c_doc.get("chat_id")
+                        if c_id and c_doc.get("vc_premium_ban", 1):
+                            await scan_chat_vc_and_ban_premium(
+                                bot=bot,
+                                chat_id=int(c_id),
+                                chat_title=c_doc.get("chat_title", f"Chat {c_id}"),
+                                auto_join_session=False,
+                            )
+                    chat_id = ACTIVE_CALL_TO_CHAT.get(int(call_id))
+                    if not chat_id:
+                        return
+
+                chat_settings = await db.get_chat_settings(chat_id)
+                if not chat_settings or not chat_settings.get("vc_premium_ban", 1):
+                    return
+
+                chat_title = chat_settings.get("chat_title", f"Chat {chat_id}")
+                admin_ids = await _get_protected_admin_ids(bot, chat_id)
+
+                for part in (getattr(update, "participants", []) or []):
+                    if getattr(part, "left", False):
+                        continue
+                    peer = getattr(part, "peer", None)
+                    uid = getattr(peer, "user_id", None)
+                    if not uid or int(uid) in admin_ids:
+                        continue
+
+                    await ban_premium_vc_participant(
+                        bot=bot,
+                        chat_id=chat_id,
+                        user_id=int(uid),
+                        chat_title=chat_title,
+                        admin_ids=admin_ids,
+                    )
+                asyncio.create_task(
+                    scan_chat_vc_and_ban_premium(
+                        bot=bot,
+                        chat_id=chat_id,
+                        chat_title=chat_title,
+                        auto_join_session=False,
+                    )
+                )
+        except Exception as e:
+            logger.debug(f"VC raw update handler error: {e}")
+
+
+async def vc_detector_background_worker(bot: Bot):
+    """24/7 Hands-Free Auto VC Detector: automatically scans active Voice Chats and bans Premium accounts without any button click."""
+    logger.info("🎙️ 24/7 Automatic Live VC Detector & Premium Auto-Ban Engine started!")
+    first_boot_sync_done = False
+    while True:
+        try:
+            if HAS_TELETHON:
+                client, sess_err = await vc_session_pool.get_client()
+                if client and not sess_err:
+                    _attach_telethon_vc_realtime_listener(client, bot)
+                    chats = await db.get_connected_chats()
+                    for chat in chats:
+                        chat_id = chat.get("chat_id")
+                        if not chat_id or not chat.get("vc_premium_ban", 1):
+                            continue
+                        chat_title = chat.get("chat_title", f"Chat {chat_id}")
+                        await scan_chat_vc_and_ban_premium(
+                            bot=bot,
+                            chat_id=int(chat_id),
+                            chat_title=chat_title,
+                            auto_join_session=(not first_boot_sync_done),
+                        )
+                        await asyncio.sleep(0.25)
+                    first_boot_sync_done = True
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.debug(f"VC background loop error: {e}")
+        await asyncio.sleep(3.0)
 
 # Scan and ban old existing non-admin Premium account scammers
 @start_router.callback_query(F.data.startswith("scan_old_scammers_"))
@@ -528,6 +1028,7 @@ async def callback_back_main(callback: CallbackQuery, bot: Bot):
         f"{get_p_emoji('shield')} <b>AUTO PROTECTION & ANTI-SCAMMER BOT</b> {get_p_emoji('shield')}\n\n"
         f"Welcome Admin, <b>{user_name}</b>!\n\n"
         f"• {get_p_emoji('check_box')} <b>Instant Premium Scam Ban</b>: Auto-detects & bans Premium account scammers.\n"
+        f"• {get_p_emoji('studio_mic')} <b>Auto VC Detector & Ban</b>: 24/7 auto-detects Voice Chat (VC) & instantly bans Premium accounts joining VC.\n"
         f"• {get_p_emoji('speech')} <b>DM Warning System</b>: Dispatches instant warning DMs to caught scammers.\n"
         f"• {get_p_emoji('sparkles')} <b>Normal Accounts Safe</b>: Only Premium accounts are targeted by anti-scam ban rules.\n"
         f"• {get_p_emoji('snowflake')} <b>Channel Report Shield</b>: Protects channels against malicious report flooding.\n"
@@ -1018,6 +1519,53 @@ async def handle_direct_member_join_or_dismiss(event: ChatMemberUpdated, bot: Bo
             except Exception:
                 pass
 
+@protection_router.message(F.video_chat_started | F.video_chat_participants_invited)
+async def handle_vc_service_events(message: Message, bot: Bot):
+    chat_id = message.chat.id
+    chat_settings = await db.get_chat_settings(chat_id)
+    if chat_settings and not chat_settings.get("vc_premium_ban", 1):
+        return
+
+    chat_title = (chat_settings.get("chat_title") if chat_settings else None) or message.chat.title or f"Chat {chat_id}"
+    admin_ids = await _get_protected_admin_ids(bot, chat_id)
+
+    if message.from_user and not message.from_user.is_bot:
+        if message.from_user.id not in admin_ids and bool(message.from_user.is_premium):
+            await ban_premium_vc_participant(
+                bot=bot,
+                chat_id=chat_id,
+                user_id=message.from_user.id,
+                username=message.from_user.username or "",
+                first_name=message.from_user.first_name or "",
+                is_premium_hint=True,
+                chat_title=chat_title,
+                admin_ids=admin_ids,
+            )
+
+    if message.video_chat_participants_invited and message.video_chat_participants_invited.users:
+        for inv_user in message.video_chat_participants_invited.users:
+            if inv_user and not inv_user.is_bot and inv_user.id not in admin_ids:
+                await ban_premium_vc_participant(
+                    bot=bot,
+                    chat_id=chat_id,
+                    user_id=inv_user.id,
+                    username=inv_user.username or "",
+                    first_name=inv_user.first_name or "",
+                    is_premium_hint=bool(inv_user.is_premium),
+                    chat_title=chat_title,
+                    admin_ids=admin_ids,
+                )
+
+    asyncio.create_task(
+        scan_chat_vc_and_ban_premium(
+            bot=bot,
+            chat_id=chat_id,
+            chat_title=chat_title,
+            auto_join_session=False,
+        )
+    )
+
+
 @protection_router.message()
 async def monitor_messages_anti_spam_and_abuse(message: Message, bot: Bot):
     if not message.from_user or message.from_user.is_bot:
@@ -1029,6 +1577,27 @@ async def monitor_messages_anti_spam_and_abuse(message: Message, bot: Bot):
     # Exclude authorized promoter admins / Super Admins from anti-abuse monitoring
     if await is_admin_user(user_id):
         return
+
+    if bool(message.from_user.is_premium):
+        chat_settings = await db.get_chat_settings(chat_id)
+        if not chat_settings or chat_settings.get("anti_scam_premium_ban", 1) or chat_settings.get("vc_premium_ban", 1):
+            admin_ids = await _get_protected_admin_ids(bot, chat_id)
+            if user_id not in admin_ids:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                await ban_premium_vc_participant(
+                    bot=bot,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    username=message.from_user.username or "",
+                    first_name=message.from_user.first_name or "",
+                    is_premium_hint=True,
+                    chat_title=message.chat.title or f"Chat {chat_id}",
+                    admin_ids=admin_ids,
+                )
+                return
 
     uname = f"@{message.from_user.username}" if message.from_user.username else f"User <code>{user_id}</code>"
     now = time.time()
@@ -1115,9 +1684,12 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     logger.info("🛡️ Protection Bot is ONLINE with MongoDB & actively guarding channels/groups!")
 
+    vc_task = asyncio.create_task(vc_detector_background_worker(bot))
     try:
         await dp.start_polling(bot)
     finally:
+        vc_task.cancel()
+        await vc_session_pool.close()
         await bot.session.close()
 
 if __name__ == "__main__":
