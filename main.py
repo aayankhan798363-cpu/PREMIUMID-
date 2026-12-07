@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import html
+import hashlib
 import re
 from datetime import datetime
 from collections import defaultdict
@@ -33,6 +34,9 @@ try:
     from telethon.sessions import StringSession
     from telethon.errors import (
         AuthKeyDuplicatedError,
+        AuthKeyUnregisteredError,
+        SessionRevokedError,
+        UserDeactivatedBanError,
         FloodWaitError,
         UserAlreadyParticipantError,
         InviteHashExpiredError,
@@ -305,7 +309,10 @@ async def get_main_keyboard(bot_username: str, is_admin: bool = False) -> Inline
         ]
     ]
     if is_admin:
-        buttons.append([make_btn("Admin Control Panel", callback_data="cmd_admin_panel", style="danger", emoji_name="crown")])
+        buttons.append([
+            make_btn("Add Account", callback_data="cmd_userbot_login", style="success", emoji_name="phone"),
+            make_btn("Admin Control Panel", callback_data="cmd_admin_panel", style="danger", emoji_name="crown")
+        ])
 
     buttons.append([make_btn("System Status: ACTIVE", callback_data="cmd_system_status", style="success", emoji_name="diamond")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -464,15 +471,20 @@ async def callback_chat_settings_detail(callback: CallbackQuery):
         f"• <b>Channel Mass Report Shield:</b> {rs_status}\n"
     )
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    settings_rows = [
         [make_btn(f"Auto-Accept Join Requests ({btn_aa})", callback_data=f"toggle_setting_{chat_id}_auto_accept", style="success" if btn_aa == "ON" else "danger", emoji_name="check_box" if btn_aa == "ON" else "sweat")],
         [make_btn(f"Premium Scammer Auto-Ban ({btn_pb})", callback_data=f"toggle_setting_{chat_id}_anti_scam_premium_ban", style="success" if btn_pb == "ON" else "danger", emoji_name="shield" if btn_pb == "ON" else "sweat")],
         [make_btn(f"Auto VC Detector & Premium Ban ({btn_vc})", callback_data=f"toggle_setting_{chat_id}_vc_premium_ban", style="success" if btn_vc == "ON" else "danger", emoji_name="studio_mic" if btn_vc == "ON" else "sweat")],
         [make_btn(f"Channel Mass Report Shield ({btn_rs})", callback_data=f"toggle_setting_{chat_id}_report_shield", style="success" if btn_rs == "ON" else "danger", emoji_name="snowflake" if btn_rs == "ON" else "sweat")],
         [make_btn("Bulk Approve Join Requests", callback_data=f"bulk_approve_{chat_id}", style="success", emoji_name="zap")],
+    ]
+    if user_id in SUPER_ADMIN_IDS:
+        settings_rows.append([make_btn("Add Account (For Bulk Approve)", callback_data="cmd_userbot_login", style="primary", emoji_name="phone")])
+    settings_rows.extend([
         [make_btn("Scan & Ban Old Premium Scammers", callback_data=f"scan_old_scammers_{chat_id}", style="danger", emoji_name="ninja")],
         [make_btn("Back to Connected Chats", callback_data="cmd_connect_chats", style="danger", emoji_name="arrow_right")]
     ])
+    kb = InlineKeyboardMarkup(inline_keyboard=settings_rows)
     await safe_edit_message(callback, text, reply_markup=kb)
     await callback.answer()
 
@@ -518,29 +530,114 @@ def _extract_invite_hash(invite_link: str) -> str:
     return m.group(1) if m else ""
 
 
+def _is_fatal_session_error(exc: Exception) -> bool:
+    if HAS_TELETHON and isinstance(exc, (AuthKeyDuplicatedError, AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedBanError)):
+        return True
+    msg = str(exc).upper()
+    return any(k in msg for k in ("AUTH_KEY_DUPLICATED", "AUTH_KEY_UNREGISTERED", "SESSION_REVOKED", "USER_DEACTIVATED"))
+
+
+SESSION_EXPIRED_HTML = (
+    "<b>SESSION EXPIRED — LOGIN AGAIN REQUIRED</b>\n\n"
+    "• <b>Reason:</b> Duplicate IP / Session Revoked\n"
+    "• <b>Bot Status:</b> Bot is still ONLINE &amp; running\n\n"
+    "Please send <code>/login</code> or tap <b>Login Session Again</b> to login a fresh session."
+)
+
+
 class UserbotSessionPool:
-    """Manages a persistent Telethon client loaded from apnachannelmanagebot_db."""
+    """Manages a persistent, crash-proof Telethon client loaded from auto2_db (with fallback)."""
 
     def __init__(self):
         self.client: Optional["TelegramClient"] = None
         self.current_session_str: str = ""
+        self.dead_session_str: str = ""
+        self.notified_dead_session_str: str = ""
         self._lock = asyncio.Lock()
 
-    async def get_client(self) -> Tuple[Optional["TelegramClient"], Optional[str]]:
+    def reset_dead_state(self):
+        self.dead_session_str = ""
+        self.notified_dead_session_str = ""
+
+    async def notify_session_expired(self, bot: Optional[Bot], session_str: str, reason: str = "Session expired / Duplicate IP"):
+        """Send a single plain-text (no animated emojis) DM alert ONCE ever per dead session (persisted in MongoDB)."""
+        if not bot or not session_str:
+            return
+        if self.notified_dead_session_str == session_str:
+            return
+        sess_hash = hashlib.sha256(session_str.encode("utf-8")).hexdigest()
+        if await db.has_notified_dead_session(sess_hash):
+            self.notified_dead_session_str = session_str
+            return
+
+        self.notified_dead_session_str = session_str
+        await db.mark_dead_session_notified(sess_hash)
+
+        recipients = set(SUPER_ADMIN_IDS)
+        try:
+            auth_users = await db.get_all_authorized_users()
+            for u in auth_users:
+                uid = u.get("user_id")
+                if uid:
+                    recipients.add(int(uid))
+        except Exception:
+            pass
+
+        alert_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Login Session Again", callback_data="cmd_userbot_login")]
+        ])
+        alert_text = (
+            "<b>SESSION IS EXPIRED — YOU NEED TO LOGIN AGAIN</b>\n\n"
+            f"• <b>Reason:</b> <code>{html.escape(reason)}</code>\n"
+            "• <b>Bot Status:</b> Bot is still ONLINE &amp; running.\n\n"
+            "Please send <code>/login</code> or tap the button below to login a fresh session."
+        )
+        for uid in recipients:
+            try:
+                await safe_send_message(bot, uid, alert_text, reply_markup=alert_kb, parse_mode="HTML")
+            except Exception:
+                pass
+
+    async def mark_session_dead(self, bot: Optional[Bot], exc: Exception):
+        """Safely disconnect a dead/duplicated session without crashing the bot and alert admins once."""
+        async with self._lock:
+            dead_str = self.current_session_str
+            if self.client is not None:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                self.client = None
+            if dead_str:
+                self.dead_session_str = dead_str
+            self.current_session_str = ""
+        await self.notify_session_expired(bot, dead_str or "expired", reason=type(exc).__name__)
+
+    async def get_client(self, bot: Optional[Bot] = None) -> Tuple[Optional["TelegramClient"], Optional[str]]:
         if not HAS_TELETHON:
             return None, (
                 "❌ <b>Telethon library installed nahi hai!</b>\n"
                 "Please install <code>telethon</code> (<code>pip install telethon</code>)."
             )
 
+        notify_args = None
         async with self._lock:
             session_str = await db.fetch_userbot_session_from_source_db()
             if not session_str:
                 return None, (
                     "❌ <b>Active Telegram Session Nahi Mila!</b>\n\n"
-                    "<code>apnachannelmanagebot_db</code> database me koi logged-in userbot session nahi mila.\n"
-                    "Pehle ApnaChannelManage bot me apna Telegram account session login karein, phir dobara try karein."
+                    "Koi logged-in userbot session nahi mila.\n"
+                    "👉 Bot me <code>/login</code> bhejein ya <b>Admin Panel → Login Userbot Session</b> se login karein."
                 )
+
+            # If a brand-new session was saved in DB, clear the previous dead marker automatically
+            if self.dead_session_str and session_str != self.dead_session_str:
+                self.dead_session_str = ""
+                self.notified_dead_session_str = ""
+
+            # Do NOT keep hitting Telegram with an already-dead/duplicate-IP session
+            if self.dead_session_str and session_str == self.dead_session_str:
+                return None, SESSION_EXPIRED_HTML
 
             if self.client is not None and self.current_session_str == session_str:
                 try:
@@ -548,49 +645,80 @@ class UserbotSessionPool:
                         await self.client.connect()
                     if await self.client.is_user_authorized():
                         return self.client, None
+                    # Existing session became unauthorized
+                    try:
+                        await self.client.disconnect()
+                    except Exception:
+                        pass
+                    self.client = None
+                    self.current_session_str = ""
+                    self.dead_session_str = session_str
+                    notify_args = (session_str, "Session unauthorized / logged out")
                 except Exception as e:
-                    logger.warning(f"Existing userbot client check failed, reconnecting: {e}")
+                    if _is_fatal_session_error(e):
+                        logger.error(f"❌ Fatal session error on existing client ({type(e).__name__}) — keeping bot alive & alerting admins.")
+                        try:
+                            await self.client.disconnect()
+                        except Exception:
+                            pass
+                        self.client = None
+                        self.current_session_str = ""
+                        self.dead_session_str = session_str
+                        notify_args = (session_str, f"{type(e).__name__} (Duplicate IP / Revoked)")
+                    else:
+                        logger.warning(f"Existing userbot client check failed, reconnecting: {e}")
 
-            if self.client is not None:
+            if notify_args is None:
+                if self.client is not None:
+                    try:
+                        await self.client.disconnect()
+                    except Exception:
+                        pass
+                    self.client = None
+                    self.current_session_str = ""
+
+                temp_client = None
                 try:
-                    await self.client.disconnect()
-                except Exception:
-                    pass
-                self.client = None
-                self.current_session_str = ""
-
-            try:
-                client = TelegramClient(
-                    StringSession(session_str),
-                    API_ID,
-                    API_HASH,
-                    request_retries=3,
-                    connection_retries=3,
-                    retry_delay=1,
-                )
-                await client.connect()
-                if not await client.is_user_authorized():
-                    await client.disconnect()
-                    return None, (
-                        "❌ <b>Telegram Session Expire / Unauthorized Hai!</b>\n\n"
-                        "Saved session logout ya expire ho chuka hai.\n"
-                        "👉 <b>Fix:</b> Bot me <code>/login</code> bhejein ya <b>Admin Panel → 🔑 Login Userbot Session</b> se naya dedicated session login karein."
+                    temp_client = TelegramClient(
+                        StringSession(session_str),
+                        API_ID,
+                        API_HASH,
+                        request_retries=2,
+                        connection_retries=2,
+                        retry_delay=1,
+                        auto_reconnect=False,
                     )
-                self.client = client
-                self.current_session_str = session_str
-                return self.client, None
-            except AuthKeyDuplicatedError:
-                logger.error("❌ AuthKeyDuplicatedError: Session was used on two different IPs simultaneously!")
-                return None, (
-                    "🚫 <b>SESSION EXPIRED (DUPLICATE IP ERROR)!</b>\n\n"
-                    "Purana Telegram session 2 alag servers/bots par ek saath chalne ki wajah se Telegram ne block/invalidate kar diya hai (<code>AuthKeyDuplicatedError</code>).\n\n"
-                    "👉 <b>Permanent Fix:</b> Is bot ke liye alag/fresh session login karein:\n"
-                    "• Bot me <code>/login</code> send karein (Phone → OTP → 2FA), <b>ya</b>\n"
-                    "• <b>Admin Panel → 🔑 Login Userbot Session</b> par tap karein."
-                )
-            except Exception as e:
-                logger.error(f"Failed to initialize Telethon userbot client: {e}")
-                return None, f"❌ <b>Session Connect Error:</b> <code>{html.escape(str(e))}</code>"
+                    await temp_client.connect()
+                    if not await temp_client.is_user_authorized():
+                        try:
+                            await temp_client.disconnect()
+                        except Exception:
+                            pass
+                        self.dead_session_str = session_str
+                        notify_args = (session_str, "Session expired / unauthorized")
+                    else:
+                        self.client = temp_client
+                        self.current_session_str = session_str
+                        return self.client, None
+                except Exception as e:
+                    if temp_client is not None:
+                        try:
+                            await temp_client.disconnect()
+                        except Exception:
+                            pass
+                    if _is_fatal_session_error(e):
+                        logger.error(f"❌ Fatal Telethon session error ({type(e).__name__}): {e} — bot remains ONLINE.")
+                        self.dead_session_str = session_str
+                        notify_args = (session_str, f"{type(e).__name__} (Duplicate IP / Revoked)")
+                    else:
+                        logger.error(f"Failed to initialize Telethon userbot client: {e}")
+                        return None, f"❌ <b>Session Connect Error:</b> <code>{html.escape(str(e))}</code>"
+
+        if notify_args is not None:
+            await self.notify_session_expired(bot, notify_args[0], reason=notify_args[1])
+            return None, SESSION_EXPIRED_HTML
+
+        return None, SESSION_EXPIRED_HTML
 
     async def close(self):
         async with self._lock:
@@ -976,7 +1104,7 @@ async def run_bulk_join_approval(
     if not rights_ok:
         return {"ok": False, "error": rights_err}
 
-    client, sess_err = await session_pool.get_client()
+    client, sess_err = await session_pool.get_client(bot=bot)
     if sess_err or client is None:
         return {"ok": False, "error": sess_err}
 
@@ -1301,10 +1429,13 @@ async def callback_bulk_approve_requests(callback: CallbackQuery, bot: Bot):
                 except Exception:
                     pass
 
-    back_kb = InlineKeyboardMarkup(inline_keyboard=[
+    back_rows = [
         [make_btn("Back to Channel Settings", callback_data=f"chat_settings_{chat_id}", style="primary", emoji_name="gear")],
         [make_btn("Connected Chats", callback_data="cmd_connect_chats", style="danger", emoji_name="arrow_right")]
-    ])
+    ]
+    if user_id in SUPER_ADMIN_IDS:
+        back_rows.insert(0, [InlineKeyboardButton(text="Add Account", callback_data="cmd_userbot_login")])
+    back_kb = InlineKeyboardMarkup(inline_keyboard=back_rows)
 
     ACTIVE_BULK_RUNS[chat_id] = True
     try:
@@ -1539,7 +1670,7 @@ async def scan_chat_vc_and_ban_premium(
     auto_join_session: bool = False,
 ) -> Dict[str, Any]:
     """Inspect active Voice Chat / Live Stream participants in a channel/group and ban all non-admin Premium accounts."""
-    client, sess_err = await session_pool.get_client()
+    client, sess_err = await session_pool.get_client(bot=bot)
     if sess_err or client is None:
         return {"ok": False, "error": sess_err or "Userbot session unavailable", "vc_active": False, "scanned": 0, "banned": 0}
 
@@ -1593,16 +1724,7 @@ async def scan_chat_vc_and_ban_premium(
     call_id = getattr(call_obj, "id", None)
     if call_id:
         ACTIVE_CALL_TO_CHAT[int(call_id)] = int(chat_id)
-        # Send one-time instant notification when a NEW Live Stream / VC is detected active
-        if ACTIVE_LIVE_ALERTS.get(int(chat_id)) != int(call_id):
-            ACTIVE_LIVE_ALERTS[int(chat_id)] = int(call_id)
-            safe_title = html.escape(chat_title or f"Chat {chat_id}")
-            live_alert = (
-                f"🎙️🟢 <b>LIVE STREAM / VC DETECTED!</b>\n\n"
-                f"• <b>Channel/Group:</b> <b>{safe_title}</b> (<code>{chat_id}</code>)\n"
-                f"• <b>Status:</b> 24/7 Auto-Protection active — scanning & banning non-admin Premium accounts automatically!"
-            )
-            asyncio.create_task(_notify_chat_owners_and_superadmins(bot, int(chat_id), live_alert))
+        ACTIVE_LIVE_ALERTS[int(chat_id)] = int(call_id)
 
     # Paginate through ALL VC / Live Stream participants
     all_participants = []
@@ -1778,26 +1900,13 @@ def _attach_telethon_vc_realtime_listener(client: "TelegramClient", bot: Bot):
 
 
 async def vc_detector_background_worker(bot: Bot):
-    """24/7 Hands-Free Auto Live Stream / VC Detector: auto-joins session to protected chats, monitors active Live Streams & VCs, and bans non-admin Premium participants."""
-    global _last_vc_session_err_alert
+    """24/7 Hands-Free Auto Live Stream / VC Detector: never crashes on dead/duplicate-IP sessions; auto-alerts admins once and resumes automatically after /login."""
     logger.info("🎙️ 24/7 Automatic Live Stream / VC Detector & Premium Auto-Ban Engine started!")
     while True:
         try:
             if HAS_TELETHON:
-                client, sess_err = await session_pool.get_client()
+                client, sess_err = await session_pool.get_client(bot=bot)
                 if sess_err or client is None:
-                    now_t = time.time()
-                    # Alert Super Admins once every 30 minutes if userbot session is dead/expired
-                    if now_t - _last_vc_session_err_alert > 1800.0:
-                        _last_vc_session_err_alert = now_t
-                        logger.warning(f"24/7 VC Detector paused — session issue: {strip_html_tags(sess_err or '')}")
-                        for sid in SUPER_ADMIN_IDS:
-                            await safe_send_message(
-                                bot,
-                                sid,
-                                f"⚠️ <b>24/7 LIVE VC DETECTOR & BULK APPROVE PAUSED!</b>\n\n{sess_err}",
-                                parse_mode="HTML"
-                            )
                     await asyncio.sleep(15.0)
                     continue
 
@@ -1808,17 +1917,26 @@ async def vc_detector_background_worker(bot: Bot):
                     if not chat_id or not chat.get("vc_premium_ban", 1):
                         continue
                     chat_title = chat.get("chat_title", f"Chat {chat_id}")
-                    await scan_chat_vc_and_ban_premium(
-                        bot=bot,
-                        chat_id=int(chat_id),
-                        chat_title=chat_title,
-                        auto_join_session=False,
-                    )
+                    try:
+                        await scan_chat_vc_and_ban_premium(
+                            bot=bot,
+                            chat_id=int(chat_id),
+                            chat_title=chat_title,
+                            auto_join_session=False,
+                        )
+                    except Exception as e_scan:
+                        if _is_fatal_session_error(e_scan):
+                            await session_pool.mark_session_dead(bot, e_scan)
+                            break
+                        logger.debug(f"VC scan chat {chat_id} error: {e_scan}")
                     await asyncio.sleep(0.3)
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.warning(f"VC background loop error: {e}")
+            if _is_fatal_session_error(e):
+                await session_pool.mark_session_dead(bot, e)
+            else:
+                logger.warning(f"VC background loop error: {e}")
         await asyncio.sleep(4.0)
 
 
@@ -2054,7 +2172,7 @@ async def command_admin_handler(message: Message, bot: Bot):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [make_btn("Users List", callback_data="admin_view_users", style="primary", emoji_name="crown"), make_btn("Scammer Logs", callback_data="admin_view_logs", style="primary", emoji_name="ninja")],
         [make_btn("Channel Admins", callback_data="admin_view_channel_admins", style="primary", emoji_name="zap"), make_btn("Emojis Manager", callback_data="cmd_emojis_manager", style="primary", emoji_name="sparkles")],
-        [make_btn("Login Userbot Session", callback_data="cmd_userbot_login", style="primary", emoji_name="phone")],
+        [make_btn("Add Account", callback_data="cmd_userbot_login", style="primary", emoji_name="phone")],
         [make_btn("Connected Chats / Bulk Approve", callback_data="cmd_connect_chats", style="success", emoji_name="zap")],
         [make_btn("Main Menu", callback_data="cmd_back_main", style="danger", emoji_name="arrow_right")]
     ])
@@ -2115,7 +2233,7 @@ async def callback_admin_panel(callback: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [make_btn("Users", callback_data="admin_view_users", style="primary", emoji_name="crown"), make_btn("Scammer Logs", callback_data="admin_view_logs", style="primary", emoji_name="ninja")],
         [make_btn("Channel Admins", callback_data="admin_view_channel_admins", style="primary", emoji_name="zap"), make_btn("Emojis Manager", callback_data="cmd_emojis_manager", style="primary", emoji_name="sparkles")],
-        [make_btn("Login Userbot Session", callback_data="cmd_userbot_login", style="primary", emoji_name="phone")],
+        [make_btn("Add Account", callback_data="cmd_userbot_login", style="primary", emoji_name="phone")],
         [make_btn("Connected Chats / Bulk Approve", callback_data="cmd_connect_chats", style="success", emoji_name="zap")],
         [make_btn("Main Menu", callback_data="cmd_back_main", style="danger", emoji_name="arrow_right")]
     ])
@@ -2190,19 +2308,39 @@ async def callback_userbot_login(callback: CallbackQuery):
 
     await _cleanup_pending_login(user_id)
     own_info = await db.get_own_userbot_session_info()
-    cur_label = (own_info.get("account_label") or "Configured") if own_info else "Not set (using fallback)"
+    cur_label = (own_info.get("account_label") or "Connected") if own_info else "No Account Added"
 
     PENDING_USERBOT_LOGINS[user_id] = {"step": "awaiting_phone"}
     text = (
-        f"🔑 <b>DEDICATED USERBOT SESSION LOGIN</b>\n\n"
-        f"• <b>Current Dedicated Session:</b> <code>{html.escape(cur_label)}</code>\n\n"
+        f"<b>ADD ACCOUNT (FOR BULK APPROVAL)</b>\n\n"
+        f"• <b>Current Account:</b> <code>{html.escape(cur_label)}</code>\n\n"
         f"Apna Telegram <b>Phone Number</b> country code ke saath bhejein (e.g. <code>+919876543210</code>).\n"
-        f"<i>Note: Ye session sirf is AutoProtection bot ke liye save hoga taaki kabhi Duplicate IP error na aaye!</i>\n\n"
-        f"Cancel karne ke liye <code>/cancel</code> bhejein, ya direct StringSession set karne ke liye <code>/setsession &lt;session&gt;</code> use karein."
+        f"Uske baad OTP aur 2FA (agar laga ho) bhejna hoga.\n\n"
+        f"• Cancel karne ke liye: <code>/cancel</code>\n"
+        f"• Direct StringSession ke liye: <code>/setsession &lt;session&gt;</code>"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[make_btn("Cancel", callback_data="cmd_cancel_login", style="danger")]])
+    kb_rows = []
+    if own_info:
+        kb_rows.append([InlineKeyboardButton(text="Remove Current Account", callback_data="cmd_userbot_logout")])
+    kb_rows.append([InlineKeyboardButton(text="Cancel", callback_data="cmd_cancel_login")])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     await safe_edit_message(callback, text, reply_markup=kb)
     await callback.answer()
+
+
+@admin_router.callback_query(F.data == "cmd_userbot_logout")
+async def callback_userbot_logout(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if user_id not in SUPER_ADMIN_IDS:
+        await callback.answer("⛔ Super Admin Only!", show_alert=True)
+        return
+    await _cleanup_pending_login(user_id)
+    await db.clear_own_userbot_session()
+    await db.clear_dead_session_notified()
+    session_pool.reset_dead_state()
+    await session_pool.close()
+    await callback.answer("Account removed successfully!", show_alert=True)
+    await callback_admin_panel(callback)
 
 
 @admin_router.callback_query(F.data == "cmd_cancel_login")
@@ -2213,6 +2351,7 @@ async def callback_cancel_login(callback: CallbackQuery):
 
 
 @admin_router.message(Command("login"))
+@admin_router.message(Command("addaccount"))
 async def command_userbot_login(message: Message):
     user_id = message.from_user.id
     if user_id not in SUPER_ADMIN_IDS:
@@ -2221,9 +2360,12 @@ async def command_userbot_login(message: Message):
         await message.answer("❌ Telethon installed nahi hai!")
         return
     await _cleanup_pending_login(user_id)
+    own_info = await db.get_own_userbot_session_info()
+    cur_label = (own_info.get("account_label") or "Connected") if own_info else "No Account Added"
     PENDING_USERBOT_LOGINS[user_id] = {"step": "awaiting_phone"}
     await message.answer(
-        "🔑 <b>DEDICATED USERBOT SESSION LOGIN</b>\n\n"
+        f"<b>ADD ACCOUNT (FOR BULK APPROVAL)</b>\n\n"
+        f"• <b>Current Account:</b> <code>{html.escape(cur_label)}</code>\n\n"
         "Apna Telegram <b>Phone Number</b> country code ke saath bhejein (e.g. <code>+919876543210</code>).\n"
         "Cancel karne ke liye <code>/cancel</code> bhejein.",
         parse_mode="HTML"
@@ -2263,6 +2405,8 @@ async def command_set_session(message: Message):
         return
 
     await db.save_own_userbot_session(sess_str, account_label=label, saved_by=user_id)
+    await db.clear_dead_session_notified()
+    session_pool.reset_dead_state()
     await session_pool.close()
     VC_SESSION_SYNCED_CHATS.clear()
     await message.answer(
@@ -2349,6 +2493,8 @@ async def handle_userbot_login_steps(message: Message):
         label = f"{me.first_name or 'Account'} (@{me.username or me.id})"
         await _cleanup_pending_login(user_id)
         await db.save_own_userbot_session(sess_str, account_label=label, saved_by=user_id)
+        await db.clear_dead_session_notified()
+        session_pool.reset_dead_state()
         await session_pool.close()
         VC_SESSION_SYNCED_CHATS.clear()
         await message.answer(
@@ -2377,6 +2523,8 @@ async def handle_userbot_login_steps(message: Message):
         label = f"{me.first_name or 'Account'} (@{me.username or me.id})"
         await _cleanup_pending_login(user_id)
         await db.save_own_userbot_session(sess_str, account_label=label, saved_by=user_id)
+        await db.clear_dead_session_notified()
+        session_pool.reset_dead_state()
         await session_pool.close()
         VC_SESSION_SYNCED_CHATS.clear()
         await message.answer(
@@ -2828,15 +2976,16 @@ async def handle_vc_service_events(message: Message, bot: Bot):
                     admin_ids=admin_ids,
                 )
 
-    # 3. Trigger an immediate MTProto active VC scan to catch everyone currently in VC
-    asyncio.create_task(
-        scan_chat_vc_and_ban_premium(
-            bot=bot,
-            chat_id=chat_id,
-            chat_title=chat_title,
-            auto_join_session=False,
+    # 3. If a live userbot session is available, also run MTProto participant scan silently in background
+    if HAS_TELETHON and not session_pool.dead_session_str:
+        asyncio.create_task(
+            scan_chat_vc_and_ban_premium(
+                bot=bot,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                auto_join_session=False,
+            )
         )
-    )
 
 
 @protection_router.message()
